@@ -38,6 +38,25 @@ def _make_event(
     return event
 
 
+def _make_file_event(
+    user_id: str = "user_001",
+    chat_id: str = "user_001",
+    chat_type: str = "p2p",
+    message_id: str = "msg_file_001",
+    file_key: str = "file_001",
+    file_name: str = "report.txt",
+):
+    event = MagicMock()
+    event.event.sender.sender_id.open_id = user_id
+    event.event.message.chat_type = chat_type
+    event.event.message.chat_id = chat_id
+    event.event.message.message_type = "file"
+    event.event.message.content = json.dumps({"file_key": file_key, "file_name": file_name})
+    event.event.message.message_id = message_id
+    event.event.message.mentions = None
+    return event
+
+
 def _make_claude_output(text: str, session_id: str = "sid_abc123") -> list[bytes]:
     """构造 Claude CLI 的 stream-json 输出行"""
     lines = [
@@ -226,6 +245,67 @@ async def test_private_chat_streaming_updates_card():
     # 应该有多次中间更新（流式推送）+ 一次最终更新
     # 至少 2 次中间推送（text 长度 = 3 * chunk_size，每 chunk_size 推一次）
     assert len(card_updates) >= 3, f"Expected >= 3 updates, got {len(card_updates)}"
+
+
+@pytest.mark.asyncio
+async def test_file_message_downloads_and_forwards_path_to_claude():
+    from main import handle_message_async, _chat_locks
+
+    _chat_locks.clear()
+    event = _make_file_event(file_name="report.txt")
+
+    with patch("main.feishu") as mock_feishu, \
+         patch("main.store") as mock_store, \
+         patch("main.run_claude", new_callable=AsyncMock) as mock_run_claude:
+
+        mock_feishu.download_file = AsyncMock(return_value="/tmp/feishu-file-report.txt")
+        mock_feishu.send_card_to_user = AsyncMock(return_value="card_msg_001")
+        mock_feishu.update_card = AsyncMock()
+        mock_feishu.send_text_to_user = AsyncMock()
+
+        mock_session = MagicMock()
+        mock_session.session_id = None
+        mock_session.model = "claude-sonnet-4-6"
+        mock_session.cwd = "/tmp"
+        mock_session.permission_mode = "bypassPermissions"
+        mock_store.get_current = AsyncMock(return_value=mock_session)
+        mock_store.on_claude_response = AsyncMock()
+
+        mock_run_claude.return_value = ("已读取文件", "sid_file", False)
+
+        await handle_message_async(event)
+
+    mock_feishu.download_file.assert_awaited_once_with("msg_file_001", "file_001", file_name="report.txt")
+    forwarded_message = mock_run_claude.await_args.kwargs["message"]
+    assert "report.txt" in forwarded_message
+    assert "/tmp/feishu-file-report.txt" in forwarded_message
+
+
+@pytest.mark.asyncio
+async def test_sendfile_command_sends_local_file_without_running_claude(tmp_path):
+    from main import handle_message_async, _chat_locks
+
+    _chat_locks.clear()
+    local_file = tmp_path / "notes.txt"
+    local_file.write_text("hello", encoding="utf-8")
+    event = _make_event(text="/sendfile notes.txt")
+
+    with patch("main.feishu") as mock_feishu, \
+         patch("main.store") as mock_store, \
+         patch("main.run_claude", new_callable=AsyncMock) as mock_run_claude:
+
+        mock_feishu.send_file_to_user = AsyncMock(return_value="msg_sent")
+        mock_feishu.send_card_to_user = AsyncMock()
+        mock_feishu.reply_file = AsyncMock()
+
+        mock_session = MagicMock()
+        mock_session.cwd = str(tmp_path)
+        mock_store.get_current = AsyncMock(return_value=mock_session)
+
+        await handle_message_async(event)
+
+    mock_feishu.send_file_to_user.assert_awaited_once_with("user_001", str(local_file))
+    mock_run_claude.assert_not_called()
 
 
 @pytest.mark.asyncio

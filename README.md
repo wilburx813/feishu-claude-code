@@ -13,6 +13,7 @@ WebSocket 长连接，流式卡片输出，手机上随时 code review、debug�
 - **流式卡片输出** — Claude 边想边输出，工具调用进度实时可见，不是等半天发一坨
 - **Session 跨设备** — 手机上开始的对话，回到电脑前接着聊；CLI 终端的会话也能在飞书恢复
 - **图片识别** — 直接发截图给 Claude 分析
+- **文件收发** — 支持上传文件给机器人分析，也可用 `/sendfile` 把本机文件发回飞书
 - **斜杠命令** — 切换模型、恢复会话、查看用量、管理工作目录
 - **Skills 透传** — `/commit`、`/review` 等 Claude Code Skills 直接在飞书里用
 
@@ -89,6 +90,7 @@ python main.py
 |------|------|
 | `/cd ~/project` | 切换工作目录 |
 | `/ls` | 查看当前工作目录内容 |
+| `/sendfile /path/to/file` | 把本机文件发送到当前会话 |
 | `/ws save 名称 路径` | 保存命名工作空间 |
 | `/ws use 名称` | 绑定当前群组/私聊到工作空间 |
 
@@ -166,6 +168,8 @@ python main.py
 | `PERMISSION_MODE` | 否 | `bypassPermissions` | 工具权限模式 |
 | `STREAM_CHUNK_SIZE` | 否 | `20` | 流式推送的字符积累阈值 |
 | `CLAUDE_CLI_PATH` | 否 | 自动查找 | Claude CLI 可执行文件路径 |
+
+多实例运行时，建议把 `ANTHROPIC_BASE_URL`、`ANTHROPIC_AUTH_TOKEN`、`API_TIMEOUT_MS` 等公共配置放进项目根目录的 `.env.shared`；各自的 `.env.bot1`、`.env.bot2`、`.env.bot3` 只保留各自不同的飞书凭证。启动时会先加载 `.env.shared`，再加载 `--env` 指定的实例文件。
 
 ## 持久化部署
 

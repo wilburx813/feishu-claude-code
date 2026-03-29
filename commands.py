@@ -12,10 +12,11 @@ import sys
 from datetime import datetime
 from typing import Optional, Tuple
 
-from bot_config import CLAUDE_CLI, DEFAULT_CWD
+from bot_config import CLAUDE_CLI, DEFAULT_CWD, ANTHROPIC_BASE_URL, ANTHROPIC_AUTH_TOKEN
 from session_store import SessionStore, scan_cli_sessions, generate_summary, _get_api_token, _write_custom_title
 
 PLUGINS_DIR = os.path.expanduser("~/.claude/plugins")
+PROJECT_SKILLS_DIR = "/home/aris/aris/.claude/skills"
 
 
 VALID_MODES = {
@@ -45,22 +46,17 @@ HELP_TEXT = """\
 `/help` — 显示此帮助
 `/stop` — 停止当前正在运行的任务
 `/new` 或 `/clear` — 开始新 session
-`/resume` — 查看历史 sessions / `/resume [序号]` 恢复
+`/resume` — 查看历史 sessions / `/resume [序号]` 恢复 / `/resume rm [序号]` 删除
 `/model [名称]` — 切换模型（opus / sonnet / haiku 或完整 ID）
 `/mode [模式]` — 切换权限模式（default / plan / acceptEdits / bypassPermissions）
 `/status` — 显示当前 session 信息
 `/cd [路径]` — 切换工具执行的工作目录
 `/ls [路径]` — 查看当前工作目录下的文件/目录
+`/sendfile [路径]` — 把本机文件发送回当前私聊/群聊
 `/workspace` 或 `/ws` — 保存/切换群组工作空间
 
-**查看能力：**
-`/skills` — 列出已安装的 Claude Skills
-`/mcp` — 列出已配置的 MCP Servers
 `/usage` — 查看 Claude Max 订阅用量百分比和重置时间
-
-
-**Claude Skills（直接转发给 Claude 执行）：**
-`/commit` — 提交代码
+`/config` — 查看/修改 skill 常量（如 ARXIV_MAX_DOWNLOAD）
 其他 `/xxx` — 自动转发给 Claude 处理
 
 **MCP 工具：** 已配置的 MCP servers 自动可用，直接对话即可调用。
@@ -86,7 +82,7 @@ def parse_command(text: str) -> Optional[Tuple[str, str]]:
 # Bot 自身处理的命令，其余 /xxx 转发给 Claude
 BOT_COMMANDS = {
     "help", "h", "new", "clear", "resume", "model", "mode", "status", "cd", "ls",
-    "workspace", "ws", "skills", "mcp", "usage", "stop",
+    "workspace", "ws", "skills", "mcp", "usage", "stop", "config",
 }
 
 
@@ -124,6 +120,8 @@ async def _build_session_list(user_id: str, chat_id: str, store: SessionStore) -
             deduped.append(s)
 
     deduped.sort(key=lambda s: s.get("started_at", ""), reverse=True)
+    hidden = store.get_hidden_sessions(user_id)
+    deduped = [s for s in deduped if s["session_id"] not in hidden]
     return deduped[:15]
 
 
@@ -223,72 +221,346 @@ async def _format_session_list(user_id: str, chat_id: str, store: SessionStore) 
 
     if all_sessions:
         lines.append("")
-        lines.append("回复 /resume 序号 恢复")
+        lines.append("回复 `/resume 序号` 恢复，`/resume rm 序号` 删除，`/resume rm all` 全部清空")
     return "\n".join(lines)
 
 
-def _list_skills() -> str:
-    """扫描 ~/.claude/plugins 目录，列出所有可用的 slash command skills"""
-    skills = []
-    if not os.path.isdir(PLUGINS_DIR):
-        return "暂无已安装的 skills。"
-
-    for root, dirs, files in os.walk(PLUGINS_DIR):
-        if os.path.basename(root) != "commands":
-            continue
-        for fname in files:
-            if not fname.endswith(".md"):
+def _parse_skill_constants(skill_name: str) -> list[dict]:
+    """解析一个 skill 的 SKILL.md 中 ## Constants 区块的所有 KEY = VALUE 常量。"""
+    import re as _re
+    skill_file = os.path.join(PROJECT_SKILLS_DIR, skill_name, "SKILL.md")
+    if not os.path.isfile(skill_file):
+        return []
+    constants = []
+    try:
+        with open(skill_file, encoding="utf-8") as f:
+            lines = f.readlines()
+        in_constants = False
+        for i, line in enumerate(lines):
+            stripped = line.strip()
+            if stripped.startswith("## Constants"):
+                in_constants = True
                 continue
-            name = fname[:-3]
-            fpath = os.path.join(root, fname)
+            if in_constants and stripped.startswith("## "):
+                break
+            if not in_constants:
+                continue
+            m = _re.search(r'\*\*([A-Z_]+)\s*=\s*([^*\n]+?)\s*\*\*', line)
+            if not m:
+                continue
+            key = m.group(1)
+            raw_val = m.group(2).strip().strip('`')
+            # description: text after the closing **
+            desc_m = _re.search(r'\s+[—-]\s+(.+)', line[m.end():])
+            desc = desc_m.group(1).strip() if desc_m else ""
+            if len(desc) > 60:
+                desc = desc[:57] + "..."
+            constants.append({"key": key, "value": raw_val, "line": i, "desc": desc})
+    except OSError:
+        pass
+    return constants
+
+
+def _set_skill_constant(skill_name: str, key: str, new_value: str) -> tuple[bool, str]:
+    """在 skill 的 SKILL.md 中将 KEY = OLD 替换为 KEY = NEW_VALUE。
+    返回 (success, old_value_or_error_msg)。"""
+    import re as _re
+    skill_file = os.path.join(PROJECT_SKILLS_DIR, skill_name, "SKILL.md")
+    if not os.path.isfile(skill_file):
+        return False, f"skill `{skill_name}` 不存在"
+    try:
+        with open(skill_file, encoding="utf-8") as f:
+            content = f.read()
+        pattern = r'(\*\*' + _re.escape(key) + r'\s*=\s*)([^*\n]+?)(\s*\*\*)'
+        m = _re.search(pattern, content)
+        if not m:
+            return False, f"在 `{skill_name}` 中未找到常量 `{key}`"
+        old_value = m.group(2).strip().strip('`')
+        new_content = _re.sub(pattern, r'\g<1>' + new_value + r'\3', content, count=1)
+        with open(skill_file, "w", encoding="utf-8") as f:
+            f.write(new_content)
+        return True, old_value
+    except OSError as e:
+        return False, str(e)
+
+
+def _handle_config_command(args: str) -> str:
+    """处理 /config 命令：查看或修改 skill 常量（SKILL.md ## Constants）。"""
+    import re as _re
+
+    def _all_skill_constants() -> list[tuple[str, list[dict]]]:
+        result = []
+        if not os.path.isdir(PROJECT_SKILLS_DIR):
+            return result
+        for name in sorted(os.listdir(PROJECT_SKILLS_DIR)):
+            consts = _parse_skill_constants(name)
+            if consts:
+                result.append((name, consts))
+        return result
+
+    def _show_all() -> str:
+        skills = _all_skill_constants()
+        if not skills:
+            return "暂无可配置的 skill 常量。"
+        names = "、".join(f"`{s}`" for s, _ in skills)
+        return (
+            f"⚙️ 可配置的 skill：{names}\n\n"
+            f"查看详情：`/config <skill名>`\n"
+            f"修改：`/config <skill名> <常量名> <新值>`"
+        )
+
+    def _show_skill(skill_name: str) -> str:
+        consts = _parse_skill_constants(skill_name)
+        if not consts:
+            return f"❌ skill `{skill_name}` 不存在或无常量配置。"
+        lines = [f"⚙️ **{skill_name}** 常量\n"]
+        for c in consts:
+            desc = f"\n    {c['desc']}" if c['desc'] else ""
+            lines.append(f"• `{c['key']} = {c['value']}`{desc}")
+        lines.append(f"\n修改：`/config {skill_name} <常量名> <新值>`")
+        return "\n".join(lines)
+
+    args = args.strip()
+    if not args or args.lower() in ("show", "list", "查看", "显示"):
+        return _show_all()
+
+    parts = args.split(None, 2)
+
+    # /config <skill> <KEY> <value>
+    if len(parts) == 3:
+        skill_name, key, new_value = parts[0], parts[1].upper(), parts[2]
+        ok, result = _set_skill_constant(skill_name, key, new_value)
+        if ok:
+            return f"✅ `{skill_name}` → `{key}` 已从 `{result}` 改为 `{new_value}`"
+        return f"❌ {result}"
+
+    # /config <skill> <KEY>   → show that constant
+    if len(parts) == 2:
+        skill_name, key = parts[0], parts[1].upper()
+        consts = _parse_skill_constants(skill_name)
+        for c in consts:
+            if c['key'] == key:
+                return f"**{skill_name}** · `{key} = {c['value']}`\n{c['desc']}"
+        # Maybe parts[0] is a key, not a skill name — find it across all skills
+        key2 = parts[0].upper()
+        val_hint = parts[1]
+        matches = []
+        for sname, consts in _all_skill_constants():
+            for c in consts:
+                if c['key'] == key2:
+                    matches.append((sname, c))
+        if len(matches) == 1:
+            sname, c = matches[0]
+            ok, result = _set_skill_constant(sname, key2, val_hint)
+            if ok:
+                return f"✅ `{sname}` → `{key2}` 已从 `{result}` 改为 `{val_hint}`"
+        if consts:
+            return f"❌ `{skill_name}` 中未找到常量 `{key}`"
+        return _show_all()
+
+    # /config <skill>   → show that skill
+    if len(parts) == 1:
+        token = parts[0]
+        # Is it a known skill?
+        consts = _parse_skill_constants(token)
+        if consts:
+            return _show_skill(token)
+        # Is it a KEY that uniquely identifies a constant across all skills?
+        key = token.upper()
+        matches = [(sn, c) for sn, cs in _all_skill_constants() for c in cs if c['key'] == key]
+        if matches:
+            lines = [f"常量 `{key}` 出现在以下 skill："]
+            for sn, c in matches:
+                lines.append(f"• **{sn}**: `{c['value']}`  {c['desc']}")
+            return "\n".join(lines)
+        return _show_all()
+
+    return _show_all()
+
+
+def _list_skills() -> str:
+    """列出用户级 plugins 和项目级 .claude/skills。"""
+    skills = []
+    max_desc_len = 40
+
+    if os.path.isdir(PLUGINS_DIR):
+        for root, dirs, files in os.walk(PLUGINS_DIR):
+            if os.path.basename(root) != "commands":
+                continue
+            for fname in files:
+                if not fname.endswith(".md"):
+                    continue
+                name = fname[:-3]
+                fpath = os.path.join(root, fname)
+                desc = ""
+                try:
+                    with open(fpath, encoding="utf-8") as f:
+                        in_frontmatter = False
+                        for line in f:
+                            line = line.strip()
+                            if line == "---" and not in_frontmatter:
+                                in_frontmatter = True
+                                continue
+                            if line == "---" and in_frontmatter:
+                                break
+                            if in_frontmatter and line.startswith("description:"):
+                                desc = line[len("description:"):].strip().strip('"')
+                except OSError:
+                    pass
+                skills.append((name, desc, "plugin"))
+
+    if os.path.isdir(PROJECT_SKILLS_DIR):
+        for skill_name in sorted(os.listdir(PROJECT_SKILLS_DIR)):
+            skill_dir = os.path.join(PROJECT_SKILLS_DIR, skill_name)
+            if not os.path.isdir(skill_dir):
+                continue
+            fpath = os.path.join(skill_dir, "SKILL.md")
+            if not os.path.isfile(fpath):
+                continue
             desc = ""
             try:
                 with open(fpath, encoding="utf-8") as f:
-                    in_frontmatter = False
                     for line in f:
                         line = line.strip()
-                        if line == "---" and not in_frontmatter:
-                            in_frontmatter = True
-                            continue
-                        if line == "---" and in_frontmatter:
-                            break
-                        if in_frontmatter and line.startswith("description:"):
+                        if line.startswith("description:"):
                             desc = line[len("description:"):].strip().strip('"')
+                            break
             except OSError:
                 pass
-            skills.append((name, desc))
+            skills.append((skill_name, desc, "project"))
 
     if not skills:
         return "暂无已安装的 skills。"
 
-    skills.sort(key=lambda x: x[0])
+    skills.sort(key=lambda x: (x[0], x[2]))
     lines = ["🛠 **可用 Skills**（发送 `/名称` 即可调用）\n"]
-    for name, desc in skills:
+    for name, desc, source in skills:
+        if len(desc) > max_desc_len:
+            desc = desc[:max_desc_len - 3].rstrip() + "..."
         desc_str = f" — {desc}" if desc else ""
-        lines.append(f"• `/{name}`{desc_str}")
+        source_str = " [项目]" if source == "project" else ""
+        lines.append(f"• `/{name}`{source_str}{desc_str}")
     return "\n".join(lines)
 
 
 def _get_usage() -> str:
     """
-    发一个轻量 API 请求，从响应 headers 获取 Claude Max 订阅用量百分比和重置时间。
+    发一个轻量 API 请求，从响应 headers 获取用量百分比和重置时间。
+    优先使用环境变量中的第三方 Anthropic 兼容接口；否则在 macOS 上回退到 Claude Code 凭证。
     """
-    if sys.platform != "darwin":
-        return "❌ /usage 目前只支持 macOS"
-
     import urllib.request
     import urllib.error
     import ssl
+    from urllib.parse import urlparse
 
-    try:
-        result = subprocess.run(
-            ["security", "find-generic-password", "-s", "Claude Code-credentials", "-w"],
-            capture_output=True, text=True, timeout=5,
-        )
-        creds = json.loads(result.stdout.strip())
-        token = creds["claudeAiOauth"]["accessToken"]
-    except Exception as e:
-        return f"❌ 读取凭证失败：{e}"
+    base_url = ANTHROPIC_BASE_URL
+    token = ANTHROPIC_AUTH_TOKEN
+    source = "third_party"
+    host = (urlparse(base_url).hostname or "").lower()
+
+    def load_site_currency_config() -> tuple[float, str]:
+        """
+        获取站点公开的额度显示口径。
+
+        Returns:
+            (rmb_per_usd_credit, quota_display_type)
+        """
+        fallback = (650 / 1000, "USD")
+        try:
+            req = urllib.request.Request(
+                f"{base_url}/api/status",
+                headers={"Accept": "application/json"},
+                method="GET",
+            )
+            with urllib.request.urlopen(req, context=ssl.create_default_context(), timeout=10) as resp:
+                payload = json.loads(resp.read().decode("utf-8", errors="replace"))
+            data = payload.get("data") or {}
+            price = float(data.get("price") or 0)
+            display_type = str(data.get("quota_display_type") or "USD").upper()
+            if display_type == "CNY":
+                return 1.0, display_type
+            if price > 0:
+                return 1 / price, display_type
+        except Exception:
+            pass
+        return fallback
+
+    cny_per_usd_credit, quota_display_type = load_site_currency_config()
+
+    if not token:
+        if sys.platform != "darwin":
+            return "❌ /usage 需要先配置 `ANTHROPIC_AUTH_TOKEN`；macOS 下也可回退读取 Claude Code 凭证"
+        try:
+            result = subprocess.run(
+                ["security", "find-generic-password", "-s", "Claude Code-credentials", "-w"],
+                capture_output=True, text=True, timeout=5,
+            )
+            creds = json.loads(result.stdout.strip())
+            token = creds["claudeAiOauth"]["accessToken"]
+            base_url = "https://api.anthropic.com"
+            source = "claude_max"
+        except Exception as e:
+            return f"❌ 读取凭证失败：{e}"
+
+    def api_get_json(url: str, extra_headers: Optional[dict] = None) -> dict:
+        headers = {
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/json",
+        }
+        if extra_headers:
+            headers.update(extra_headers)
+        req = urllib.request.Request(url, headers=headers, method="GET")
+        with urllib.request.urlopen(req, context=ssl.create_default_context(), timeout=10) as resp:
+            return json.loads(resp.read().decode("utf-8", errors="replace"))
+
+    def fmt_money(usd: float) -> str:
+        return f"${usd:,.2f}"
+
+    def fmt_cny_credit(usd: float) -> str:
+        if quota_display_type == "CNY":
+            return f"¥{usd:,.2f}"
+        return f"¥{usd * cny_per_usd_credit:,.2f}"
+
+    if source == "third_party":
+        try:
+            sub = api_get_json(f"{base_url}/v1/dashboard/billing/subscription")
+            usage = api_get_json(f"{base_url}/v1/dashboard/billing/usage")
+        except urllib.error.HTTPError as e:
+            return f"❌ 获取第三方 API 用量失败：HTTP {e.code}"
+        except Exception as e:
+            return f"❌ 获取第三方 API 用量失败：{e}"
+
+        limit_usd = float(sub.get("soft_limit_usd") or sub.get("hard_limit_usd") or 0)
+        used_cents = float(usage.get("total_usage") or 0)
+
+        # 某些中转站会返回占位额度（如 100000000），并不能反映真实控制台余额。
+        if limit_usd >= 1_000_000:
+            return f"⚠️ 当前中转站 `{host or base_url}` 的真实控制台余额暂时不能读取。"
+
+        used_usd = used_cents / 100
+        remaining_usd = max(limit_usd - used_usd, 0)
+        pct = (used_usd / limit_usd * 100) if limit_usd > 0 else 0
+        bar_len = 20
+        filled = round(pct / 100 * bar_len) if limit_usd > 0 else 0
+        bar = "█" * filled + "░" * (bar_len - filled)
+
+        lines = ["📊 **API 用量**\n"]
+        lines.append(f"当前余额：{fmt_money(remaining_usd)}")
+        lines.append(f"历史消耗：{fmt_money(used_usd)}")
+        lines.append(f"总额度：{fmt_money(limit_usd)}")
+        lines.append("")
+        lines.append("**中文额度换算**")
+        lines.append(f"当前余额：{fmt_cny_credit(remaining_usd)}")
+        lines.append(f"历史消耗：{fmt_cny_credit(used_usd)}")
+        lines.append(f"总额度：{fmt_cny_credit(limit_usd)}")
+        if quota_display_type == "CNY":
+            lines.append("站点口径：额度直接以人民币显示")
+        else:
+            lines.append(f"汇率：1 美元额度 = ¥{cny_per_usd_credit:.2f}")
+        lines.append("")
+        lines.append("**使用进度**")
+        lines.append(f"{bar} {pct:.1f}%")
+        return "\n".join(lines)
 
     body = json.dumps({
         "model": "claude-haiku-4-5-20251001",
@@ -297,16 +569,17 @@ def _get_usage() -> str:
     }).encode()
 
     req = urllib.request.Request(
-        "https://api.anthropic.com/v1/messages",
+        f"{base_url}/v1/messages",
         data=body,
         headers={
             "Authorization": f"Bearer {token}",
-            "anthropic-beta": "oauth-2025-04-20",
             "anthropic-version": "2023-06-01",
             "Content-Type": "application/json",
         },
         method="POST",
     )
+    if source == "claude_max":
+        req.add_header("anthropic-beta", "oauth-2025-04-20")
 
     try:
         ctx = ssl.create_default_context()
@@ -350,9 +623,11 @@ def _get_usage() -> str:
     s7d = h("anthropic-ratelimit-unified-7d-status") or "unknown"
 
     if u5h is None and u7d is None:
-        return "📊 **Usage**\n\n未能获取用量数据（响应中无用量 headers）。"
+        label = "Claude Max 用量" if source == "claude_max" else "API 用量"
+        return f"📊 **{label}**\n\n未能获取用量数据（响应中无用量 headers）。"
 
-    lines = ["📊 **Claude Max 用量**\n"]
+    label = "Claude Max 用量" if source == "claude_max" else "API 用量"
+    lines = [f"📊 **{label}**\n"]
     lines.append(f"**5小时窗口**（状态：{s5h}）")
     lines.append(f"{fmt_pct(u5h)}")
     lines.append(f"重置时间：{fmt_reset(r5h)}\n")
@@ -560,6 +835,37 @@ async def handle_command(
     elif cmd == "resume":
         if not args:
             return await _format_session_list(user_id, chat_id, store)
+
+        parts = args.split()
+
+        # /resume rm N [N2 N3 ...]  —— 删除（隐藏）指定 session
+        if parts[0].lower() in ("rm", "remove", "delete", "del", "删除"):
+            idx_strs = parts[1:]
+            if not idx_strs:
+                return "⚠️ 用法：`/resume rm 序号`，支持多个序号：`/resume rm 1 3 5`，或 `/resume rm all` 全部删除"
+            all_sessions = await _build_session_list(user_id, chat_id, store)
+            # rm all
+            if len(idx_strs) == 1 and idx_strs[0].lower() in ("all", "全部", "*"):
+                for s in all_sessions:
+                    await store.hide_session(user_id, chat_id, s["session_id"])
+                return f"✅ 已删除全部 {len(all_sessions)} 条历史记录"
+            removed, errors = [], []
+            for s in idx_strs:
+                try:
+                    idx = int(s) - 1
+                    if 0 <= idx < len(all_sessions):
+                        await store.hide_session(user_id, chat_id, all_sessions[idx]["session_id"])
+                        removed.append(s)
+                    else:
+                        errors.append(f"序号 {s} 超出范围（共 {len(all_sessions)} 条）")
+                except ValueError:
+                    errors.append(f"无效序号：`{s}`")
+            lines = []
+            if removed:
+                lines.append(f"✅ 已删除 {len(removed)} 条记录（序号：{' '.join(removed)}）")
+            lines.extend(errors)
+            return "\n".join(lines)
+
         # 如果是数字序号，先在合并列表中找到对应 session_id
         try:
             idx = int(args) - 1
@@ -640,6 +946,9 @@ async def handle_command(
 
     elif cmd == "skills":
         return _list_skills()
+
+    elif cmd == "config":
+        return _handle_config_command(args)
 
     elif cmd == "mcp":
         return _list_mcp()

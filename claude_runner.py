@@ -10,7 +10,7 @@ from typing import Callable, Optional
 
 from bot_config import PERMISSION_MODE, CLAUDE_CLI
 
-IDLE_TIMEOUT = 300  # 5 分钟无任何输出视为挂死
+IDLE_TIMEOUT = 1800  # 5 分钟无任何输出视为挂死
 
 
 def _extract_text_content(value) -> str:
@@ -41,6 +41,7 @@ async def run_claude(
     model: Optional[str] = None,
     cwd: Optional[str] = None,
     permission_mode: Optional[str] = None,
+    sender_open_id: Optional[str] = None,
     on_text_chunk: Optional[Callable[[str], None]] = None,
     on_tool_use: Optional[Callable[[str, dict], None]] = None,
     on_process_start: Optional[Callable[[asyncio.subprocess.Process], None]] = None,
@@ -68,6 +69,8 @@ async def run_claude(
 
         env = os.environ.copy()
         env.pop("CLAUDECODE", None)
+        if sender_open_id:
+            env["FEISHU_SENDER_OPEN_ID"] = sender_open_id
 
         proc = await asyncio.create_subprocess_exec(
             *cmd,

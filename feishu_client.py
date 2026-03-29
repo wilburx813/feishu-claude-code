@@ -7,13 +7,15 @@ import asyncio
 import json
 import os
 import tempfile
-import time
 from typing import Optional
 
 import lark_oapi as lark
 from lark_oapi.api.im.v1.model import (
+    CreateFileRequest,
+    CreateFileRequestBody,
     CreateMessageRequest,
     CreateMessageRequestBody,
+    GetMessageResourceRequest,
     PatchMessageRequest,
     PatchMessageRequestBody,
     ReplyMessageRequest,
@@ -195,39 +197,72 @@ class FeishuClient:
         except Exception as e:
             print(f"[warn] 更新卡片最终失败: {e}", flush=True)
 
-    async def download_image(self, message_id: str, image_key: str) -> str:
-        """下载飞书图片到临时文件，返回本地路径"""
-        import asyncio
-        import ssl
-        import urllib.request
+    def _sanitize_filename(self, file_name: str, fallback_name: str) -> str:
+        """保留 basename，避免消息中的文件名影响本地路径。"""
+        clean = os.path.basename((file_name or "").strip())
+        return clean or fallback_name
 
-        ctx = ssl.create_default_context()
-
-        # 获取 tenant_access_token
-        token_body = json.dumps({"app_id": self._app_id, "app_secret": self._app_secret}).encode()
-        token_req = urllib.request.Request(
-            "https://open.feishu.cn/open-apis/auth/v3/tenant_access_token/internal",
-            data=token_body,
-            headers={"Content-Type": "application/json"},
-            method="POST",
+    async def download_message_resource(
+        self,
+        message_id: str,
+        file_key: str,
+        resource_type: str,
+        file_name: str = "",
+    ) -> str:
+        """下载消息资源到临时目录，返回本地路径。"""
+        req = (
+            GetMessageResourceRequest.builder()
+            .message_id(message_id)
+            .file_key(file_key)
+            .type(resource_type)
+            .build()
         )
-        with urllib.request.urlopen(token_req, context=ctx, timeout=10) as r:
-            token = json.loads(r.read())["tenant_access_token"]
+        resp = await self.client.im.v1.message_resource.aget(req)
+        if getattr(resp, "code", -1) != 0 or getattr(resp, "file", None) is None:
+            raise RuntimeError(f"下载资源失败: {getattr(resp, 'code', '?')} {getattr(resp, 'msg', '')}")
 
-        # 下载图片
-        url = f"https://open.feishu.cn/open-apis/im/v1/messages/{message_id}/resources/{image_key}?type=image"
-        img_req = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}"})
-        tmp_path = os.path.join(tempfile.gettempdir(), f"feishu-img-{int(time.time())}.jpg")
-        with urllib.request.urlopen(img_req, context=ctx, timeout=15) as r:
-            ct = r.headers.get("Content-Type", "")
-            if "png" in ct:
-                tmp_path = tmp_path.replace(".jpg", ".png")
-            elif "gif" in ct:
-                tmp_path = tmp_path.replace(".jpg", ".gif")
-            with open(tmp_path, "wb") as f:
-                f.write(r.read())
-
+        default_name = "image.jpg" if resource_type == "image" else "file.bin"
+        local_name = self._sanitize_filename(file_name or getattr(resp, "file_name", ""), default_name)
+        fd, tmp_path = tempfile.mkstemp(prefix=f"feishu-{resource_type}-", suffix=f"-{local_name}")
+        os.close(fd)
+        with open(tmp_path, "wb") as f:
+            f.write(resp.file.read())
         return tmp_path
+
+    async def download_image(self, message_id: str, image_key: str, file_name: str = "") -> str:
+        """下载飞书图片到临时文件，返回本地路径。"""
+        return await self.download_message_resource(message_id, image_key, "image", file_name=file_name)
+
+    async def download_file(self, message_id: str, file_key: str, file_name: str = "") -> str:
+        """下载飞书文件到临时文件，返回本地路径。"""
+        return await self.download_message_resource(message_id, file_key, "file", file_name=file_name)
+
+    async def upload_file(self, file_path: str) -> str:
+        """上传本地文件到飞书，返回 file_key。"""
+        abs_path = os.path.abspath(os.path.expanduser(file_path))
+        if not os.path.isfile(abs_path):
+            raise FileNotFoundError(abs_path)
+
+        with open(abs_path, "rb") as f:
+            req = (
+                CreateFileRequest.builder()
+                .request_body(
+                    CreateFileRequestBody.builder()
+                    .file_type("stream")
+                    .file_name(os.path.basename(abs_path))
+                    .file(f)
+                    .build()
+                )
+                .build()
+            )
+            resp = await self.client.im.v1.file.acreate(req)
+
+        if not resp.success():
+            raise RuntimeError(f"上传文件失败: {resp.code} {resp.msg}")
+        file_key = getattr(getattr(resp, "data", None), "file_key", "")
+        if not file_key:
+            raise RuntimeError("上传文件失败: 响应中缺少 file_key")
+        return file_key
 
     async def send_text_to_user(self, open_id: str, text: str) -> str:
         """发送纯文本消息"""
@@ -246,4 +281,63 @@ class FeishuClient:
         resp = await self.client.im.v1.message.acreate(req)
         if not resp.success():
             raise RuntimeError(f"发送文本消息失败: {resp.code} {resp.msg}")
+        return resp.data.message_id
+
+    async def send_file_to_user(self, open_id: str, file_path: str) -> str:
+        """向用户发送文件消息。"""
+        file_key = await self.upload_file(file_path)
+        req = (
+            CreateMessageRequest.builder()
+            .receive_id_type("open_id")
+            .request_body(
+                CreateMessageRequestBody.builder()
+                .receive_id(open_id)
+                .msg_type("file")
+                .content(json.dumps({"file_key": file_key}))
+                .build()
+            )
+            .build()
+        )
+        resp = await self.client.im.v1.message.acreate(req)
+        if not resp.success():
+            raise RuntimeError(f"发送文件消息失败: {resp.code} {resp.msg}")
+        return resp.data.message_id
+
+    async def send_file_to_chat(self, chat_id: str, file_path: str) -> str:
+        """向群聊发送文件消息。"""
+        file_key = await self.upload_file(file_path)
+        req = (
+            CreateMessageRequest.builder()
+            .receive_id_type("chat_id")
+            .request_body(
+                CreateMessageRequestBody.builder()
+                .receive_id(chat_id)
+                .msg_type("file")
+                .content(json.dumps({"file_key": file_key}))
+                .build()
+            )
+            .build()
+        )
+        resp = await self.client.im.v1.message.acreate(req)
+        if not resp.success():
+            raise RuntimeError(f"发送文件消息失败: {resp.code} {resp.msg}")
+        return resp.data.message_id
+
+    async def reply_file(self, message_id: str, file_path: str) -> str:
+        """回复一条文件消息。"""
+        file_key = await self.upload_file(file_path)
+        req = (
+            ReplyMessageRequest.builder()
+            .message_id(message_id)
+            .request_body(
+                ReplyMessageRequestBody.builder()
+                .msg_type("file")
+                .content(json.dumps({"file_key": file_key}))
+                .build()
+            )
+            .build()
+        )
+        resp = await self.client.im.v1.message.areply(req)
+        if not resp.success():
+            raise RuntimeError(f"回复文件消息失败: {resp.code} {resp.msg}")
         return resp.data.message_id

@@ -616,3 +616,22 @@ class SessionStore:
             chat_id = user_id
 
         return (await self._ensure_chat_data(user_id, chat_id))["current"]
+
+    def get_hidden_sessions(self, user_id: str) -> set:
+        """返回该用户已隐藏的 session ID 集合"""
+        return set(self._user(user_id).get("hidden_sessions", []))
+
+    async def hide_session(self, user_id: str, chat_id: str, session_id: str):
+        """从 /resume 列表中隐藏一条 session（同时从飞书历史移除）"""
+        chat_data = await self._ensure_chat_data(user_id, chat_id)
+        # 从飞书 history 中移除
+        chat_data["history"] = [
+            h for h in chat_data.get("history", [])
+            if h["session_id"] != session_id
+        ]
+        # 加入用户级隐藏集合（对 CLI 纯 session 也生效）
+        user = self._user(user_id)
+        hidden = user.setdefault("hidden_sessions", [])
+        if session_id not in hidden:
+            hidden.append(session_id)
+        await self._save_async()

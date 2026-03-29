@@ -2,7 +2,7 @@
 飞书 × Claude Code Bot
 通过飞书 WebSocket 长连接接收私聊/群聊消息，调用本机 claude CLI 回复，支持流式卡片输出。
 
-启动：python main.py
+启动：python main.py [--env .env.bot2]
 """
 
 import asyncio
@@ -12,6 +12,17 @@ import os
 import threading
 import time
 import traceback
+
+# ── --env 参数：在加载 bot_config 前解析，支持多实例 ──────────
+# 用法：python main.py --env .env.bot2
+_argv = sys.argv[1:]
+for _i, _arg in enumerate(_argv):
+    if _arg in ('--env', '-e') and _i + 1 < len(_argv):
+        os.environ['DOTENV_PATH'] = _argv[_i + 1]
+        break
+    if _arg.startswith('--env='):
+        os.environ['DOTENV_PATH'] = _arg.split('=', 1)[1]
+        break
 
 # 确保项目目录在 sys.path 最前面
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -154,20 +165,33 @@ async def handle_message_async(event: P2ImMessageReceiveV1):
         _chat_locks[chat_id] = asyncio.Lock()
     lock = _chat_locks[chat_id]
 
+    # 如果锁已被占用（前一条消息正在处理），立即发送"已排队"卡片给用户
+    queued_card_id = None
+    if lock.locked():
+        try:
+            queued_msg = "⏳ 上一条消息正在处理中，您的消息已排队，处理完毕后自动回复..."
+            if is_group:
+                queued_card_id = await feishu.reply_card(msg.message_id, content=queued_msg, loading=False)
+            else:
+                queued_card_id = await feishu.send_card_to_user(user_id, content=queued_msg, loading=False)
+        except Exception as e:
+            print(f"[warn] 发送排队提示失败: {e}", flush=True)
+
     async with lock:
         try:
-            await _process_message(user_id, chat_id, is_group, msg)
+            await _process_message(user_id, chat_id, is_group, msg, queued_card_id=queued_card_id)
         except Exception as e:
             print(f"[error] 消息处理异常: {type(e).__name__}: {e}", flush=True)
             traceback.print_exc(file=sys.stdout)
             sys.stdout.flush()
 
 
-async def _process_message(user_id: str, chat_id: str, is_group: bool, msg):
+async def _process_message(user_id: str, chat_id: str, is_group: bool, msg, queued_card_id: str = None):
     """实际处理消息的逻辑，在 per-chat lock 保护下执行"""
     print(f"[处理消息] user={user_id[:8]}... chat={chat_id[:8]}... is_group={is_group}", flush=True)
     text = ""
     img_path = None
+    file_path = None
 
     if msg.message_type == "text":
         try:
@@ -207,6 +231,31 @@ async def _process_message(user_id: str, chat_id: str, is_group: bool, msg):
                 await feishu.send_text_to_user(user_id, f"❌ 下载图片失败：{e}")
             return
 
+    elif msg.message_type == "file":
+        try:
+            payload = json.loads(msg.content)
+            file_key = payload.get("file_key", "")
+            file_name = payload.get("file_name", "")
+            if not file_key:
+                return
+            file_path = await feishu.download_file(msg.message_id, file_key, file_name=file_name)
+            display_name = file_name or os.path.basename(file_path)
+            text = (
+                f"[用户发送了一个文件，文件名：{display_name}，本地路径：{file_path}。"
+                "请先检查你是否能直接读取或分析这个文件；如果能就直接处理，"
+                "如果不能，请明确说明需要用户转换成什么格式。直接回复用中文]"
+            )
+        except Exception as e:
+            print(f"[error] 下载文件失败: {e}", flush=True)
+            if is_group:
+                try:
+                    await feishu.reply_card(msg.message_id, content=f"❌ 下载文件失败：{e}", loading=False)
+                except Exception:
+                    pass
+            else:
+                await feishu.send_text_to_user(user_id, f"❌ 下载文件失败：{e}")
+            return
+
     else:
         return  # 不支持的消息类型
 
@@ -214,6 +263,40 @@ async def _process_message(user_id: str, chat_id: str, is_group: bool, msg):
     parsed = parse_command(text)
     if parsed:
         cmd, args = parsed
+        if cmd in ("sendfile", "send"):
+            if not args:
+                reply = "⚠️ 用法：`/sendfile 路径`"
+                if is_group:
+                    await feishu.reply_card(msg.message_id, content=reply, loading=False)
+                else:
+                    await feishu.send_card_to_user(user_id, content=reply, loading=False)
+                return
+
+            cur = await store.get_current(user_id, chat_id)
+            raw_target = os.path.expanduser(args.strip())
+            target = raw_target if os.path.isabs(raw_target) else os.path.abspath(os.path.join(cur.cwd, raw_target))
+            if not os.path.isfile(target):
+                reply = f"❌ 文件不存在：`{target}`"
+                if is_group:
+                    await feishu.reply_card(msg.message_id, content=reply, loading=False)
+                else:
+                    await feishu.send_card_to_user(user_id, content=reply, loading=False)
+                return
+
+            try:
+                if is_group:
+                    await feishu.reply_file(msg.message_id, target)
+                else:
+                    await feishu.send_file_to_user(user_id, target)
+            except Exception as e:
+                reply = f"❌ 发送文件失败：{e}"
+                if is_group:
+                    await feishu.reply_card(msg.message_id, content=reply, loading=False)
+                else:
+                    await feishu.send_card_to_user(user_id, content=reply, loading=False)
+                return
+            return
+
         reply = await handle_command(cmd, args, user_id, chat_id, store)
         if reply is not None:
             if cmd == "resume" and not args:
@@ -236,7 +319,11 @@ async def _process_message(user_id: str, chat_id: str, is_group: bool, msg):
 
     # 1. 发送"思考中"占位卡片，拿到 message_id
     try:
-        if is_group:
+        if queued_card_id:
+            # 复用排队提示卡片，更新为"思考中"
+            card_msg_id = queued_card_id
+            await feishu.update_card(card_msg_id, "⏳ 思考中...")
+        elif is_group:
             card_msg_id = await feishu.reply_card(msg.message_id, loading=True)
         else:
             card_msg_id = await feishu.send_card_to_user(user_id, loading=True)
@@ -303,6 +390,7 @@ async def _process_message(user_id: str, chat_id: str, is_group: bool, msg):
             model=session.model,
             cwd=session.cwd,
             permission_mode=session.permission_mode,
+            sender_open_id=user_id,
             on_text_chunk=on_text_chunk,
             on_tool_use=on_tool_use,
             on_process_start=lambda proc: _active_runs.attach_process(user_id, proc),
@@ -379,7 +467,9 @@ def on_message_receive(data: P2ImMessageReceiveV1) -> None:
 # ── 启动 ──────────────────────────────────────────────────────
 
 def main():
+    env_label = os.environ.get('DOTENV_PATH', '.env')
     print("🚀 飞书 Claude Bot 启动中...")
+    print(f"   配置文件    : {env_label}")
     print(f"   App ID      : {config.FEISHU_APP_ID}")
     print(f"   默认模型    : {config.DEFAULT_MODEL}")
     print(f"   默认工作目录: {config.DEFAULT_CWD}")
